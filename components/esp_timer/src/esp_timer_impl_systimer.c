@@ -5,7 +5,10 @@
  */
 
 #include <zephyr/sys/util.h>
-#include "sdkconfig.h"
+#include <zephyr/irq.h>
+#include <zephyr/device.h>
+#include <soc/soc.h>
+#include <soc.h>
 #include "esp_timer_impl.h"
 #include "esp_err.h"
 #include "esp_timer.h"
@@ -23,6 +26,7 @@
 #include "hal/systimer_ll.h"
 #include "hal/systimer_types.h"
 #include "hal/systimer_hal.h"
+#include <zephyr/drivers/interrupt_controller/intc_esp32.h>
 
 /**
  * @file esp_timer_systimer.c
@@ -35,8 +39,6 @@
  * @note systimer counter0 and alarm2 are adopted to implemented esp_timer
  */
 
-ESP_LOG_ATTR_TAG(TAG, "esp_timer_systimer");
-
 #define NOT_USED 0xBAD00FAD
 
 /* Interrupt handle returned by the interrupt allocator */
@@ -45,7 +47,9 @@ ESP_LOG_ATTR_TAG(TAG, "esp_timer_systimer");
 #else
 #define ISR_HANDLERS (1)
 #endif
+#ifndef __ZEPHYR__
 static intr_handle_t s_timer_interrupt_handle[ISR_HANDLERS] = { NULL };
+#endif
 
 /* Function from the upper layer to be called when the interrupt happens.
  * Registered in esp_timer_impl_init.
@@ -85,13 +89,15 @@ void ESP_TIMER_IRAM_ATTR esp_timer_impl_set_alarm_id(uint64_t timestamp, unsigne
     esp_os_exit_critical_safe(&s_time_update_lock);
 }
 
-static void ESP_TIMER_IRAM_ATTR timer_alarm_isr(void *arg)
+static void ESP_TIMER_IRAM_ATTR timer_alarm_isr(const void *arg)
 {
 #if ISR_HANDLERS == 1
     /* clear the interrupt */
     systimer_ll_clear_alarm_int(systimer_hal.dev, SYSTIMER_ALARM_ESPTIMER);
     /* Call the upper layer handler */
-    (*s_alarm_handler)(arg);
+    if (s_alarm_handler != NULL) {
+        (*s_alarm_handler)((void *)arg);
+    }
 #else
     static volatile uint32_t processed_by = NOT_USED;
     static volatile bool pending_alarm = false;
@@ -110,7 +116,7 @@ static void ESP_TIMER_IRAM_ATTR timer_alarm_isr(void *arg)
                 systimer_ll_clear_alarm_int(systimer_hal.dev, SYSTIMER_ALARM_ESPTIMER);
                 esp_os_exit_critical_isr(&s_time_update_lock);
 
-                (*s_alarm_handler)(arg);
+                (*s_alarm_handler)((void *)arg);
 
                 esp_os_enter_critical_isr(&s_time_update_lock);
                 /* Another alarm could have occurred while were handling the previous alarm.
@@ -183,42 +189,52 @@ esp_err_t esp_timer_impl_early_init(void)
     return ESP_OK;
 }
 
+/*
+ * esp_timer runs on the ESPTIMER alarm comparator (SYSTIMER_ALARM_ESPTIMER),
+ * whose interrupt-matrix source is SYSTIMER_TARGET2.
+ *
+ * Where the systimer also drives the OS tick (CONFIG_ESP32_SYS_TIMER),
+ * systimer0 is the tick node (SYSTIMER_TARGET0, esp32_sys_timer.c) and the
+ * devicetree gives esp_timer its own node, systimer1, on a separate CPU line.
+ * Where the OS tick is the Xtensa core timer (ESP32-S2, ESP32-S3), there is no
+ * systimer1 and systimer0 itself carries SYSTIMER_TARGET2 for esp_timer.
+ */
+#if DT_NODE_EXISTS(DT_NODELABEL(systimer1))
+BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(DT_NODELABEL(systimer1)),
+             "esp_timer needs systimer1: systimer0 is the OS tick source");
+#define ESP_TIMER_SYSTIMER_NODE DT_NODELABEL(systimer1)
+#else
+#define ESP_TIMER_SYSTIMER_NODE DT_NODELABEL(systimer0)
+#endif
+
 esp_err_t esp_timer_impl_init(intr_handler_t alarm_handler)
 {
-    if (s_timer_interrupt_handle[0] != NULL) {
-        ESP_EARLY_LOGE(TAG, "timer ISR is already initialized");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    int isr_flags = ESP_INTR_FLAG_INTRDISABLED
-                    | ((1 << CONFIG_ESP_TIMER_INTERRUPT_LEVEL) & ESP_INTR_FLAG_LEVELMASK)
-#if !SYSTIMER_LL_INT_LEVEL
-                    | ESP_INTR_FLAG_EDGE
-#endif
+/*
+ * Declare ESP_INTR_FLAG_IRAM only when timer_alarm_isr is placed in IRAM
+ * (ESP_TIMER_IRAM_ATTR == IRAM_ATTR, i.e. CONFIG_ESP_TIMER_IN_IRAM). The
+ * devicetree flags cell sets which lines stay enabled during flash operations.
+ */
 #if CONFIG_ESP_TIMER_IN_IRAM
-                    | ESP_INTR_FLAG_IRAM
+#define ESP_TIMER_ISR_IRAM_FLAG ESP_INTR_FLAG_IRAM
+#else
+#define ESP_TIMER_ISR_IRAM_FLAG 0
 #endif
-                    ;
 
-    esp_err_t err = esp_intr_alloc(ETS_SYSTIMER_TARGET2_INTR_SOURCE, isr_flags,
-                                   &timer_alarm_isr, NULL,
-                                   &s_timer_interrupt_handle[0]);
-    if (err != ESP_OK) {
-        ESP_EARLY_LOGE(TAG, "esp_intr_alloc failed (0x%x)", err);
-        return err;
-    }
+    IRQ_CONNECT(DT_IRQN(ESP_TIMER_SYSTIMER_NODE), 0, timer_alarm_isr, NULL,
+                ESP_TIMER_ISR_IRAM_FLAG);
 
     if (s_alarm_handler == NULL) {
         s_alarm_handler = alarm_handler;
+        /* TODO: if SYSTIMER is used for anything else, access to SYSTIMER_INT_ENA_REG has to be
+         * protected by a shared spinlock. Since this code runs as part of early startup, this
+         * is practically not an issue.
+         */
         systimer_hal_enable_alarm_int(&systimer_hal, SYSTIMER_ALARM_ESPTIMER);
     }
 
-    err = esp_intr_enable(s_timer_interrupt_handle[0]);
-    if (err != ESP_OK) {
-        ESP_EARLY_LOGE(TAG, "Can not enable ISR (0x%0x)", err);
-    }
+    irq_enable(DT_IRQN(ESP_TIMER_SYSTIMER_NODE));
 
-    return err;
+    return 0;
 }
 
 void esp_timer_impl_deinit(void)
@@ -226,6 +242,7 @@ void esp_timer_impl_deinit(void)
     systimer_ll_enable_alarm(systimer_hal.dev, SYSTIMER_ALARM_ESPTIMER, false);
     /* TODO: may need a spinlock, see the note related to SYSTIMER_INT_ENA_REG in systimer_hal_init */
     systimer_ll_enable_alarm_int(systimer_hal.dev, SYSTIMER_ALARM_ESPTIMER, false);
+#ifndef __ZEPHYR__
     for (unsigned i = 0; i < ISR_HANDLERS; i++) {
         if (s_timer_interrupt_handle[i] != NULL) {
             esp_intr_disable(s_timer_interrupt_handle[i]);
@@ -233,6 +250,9 @@ void esp_timer_impl_deinit(void)
             s_timer_interrupt_handle[i] = NULL;
         }
     }
+#else
+    irq_disable(DT_IRQN(ESP_TIMER_SYSTIMER_NODE));
+#endif
     s_alarm_handler = NULL;
 }
 
